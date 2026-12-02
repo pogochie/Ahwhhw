@@ -1,0 +1,1377 @@
+--[[
+	Module Editor v5
+	=================
+	Loads a ModuleScript (by path or by scanning the game), lists the editable
+	values inside its tables, and lets you change them with type-safe input.
+
+	Fixed / improved over v4:
+	  * Search box variable shadowing: the Manual tab was filtering with the
+	    Detector tab's search text (second `local searchBox` hid the first one).
+	  * Detector keeps the v4 flow: tapping a module copies its path into the
+	    Manual tab and jumps straight there (the v4 value editor in that tab
+	    could never run - nothing ever set detLoadedTable/detSelectedPath -
+	    so those dead controls were removed).
+	  * Rows update by reference instead of Text:match("^"..path), which broke on
+	    paths containing ".", "-", "%" and updated the wrong rows.
+	  * Table paths are sorted deterministically, cycle-safe and capped
+	    (MAX_ROWS / MAX_DEPTH) so huge modules cannot freeze or crash the UI.
+	  * Values keep their original type (string "100" stays a string, number stays
+	    number, boolean accepts true/false/1/0); other types are refused with a
+	    clear message instead of corrupting the table.
+	  * Modules returning a non-table no longer crash the loader (pairs() error).
+	  * Explicit LayoutOrder everywhere, so the search box cannot jump below the
+	    list; search now sits directly above the list it filters.
+	  * The path list and the value editor stay side by side on every screen
+	    size (no stacked layout on phones), like in v4.
+	  * Dragging uses the exact input channels v4 used (proven to work on
+	    phones): start on the handle, move via UserInputService, end only on
+	    the input that started it (another finger lifting cannot cancel it).
+	    It never reads input.Target - InputObject has no such member, so that
+	    read threw inside InputBegan and silently disabled ALL dragging on
+	    mobile while taps still worked (which is why the circle only opened).
+	    Movement keeps the original UDim2 (no viewport conversion) and is
+	    clamped so at least 64px of an object stays visible instead of pinning
+	    it in place; the floating button still ignores clicks that followed a
+	    drag, and dragging the title bar no longer fires a click.
+	  * QoL: RightShift toggles the window, Enter submits a text box, path input
+	    accepts "game.ReplicatedStorage.X", names match case-insensitively, long
+	    errors wrap instead of clipping, selected row is highlighted.
+	  * Optional "Copy Path" button (works in executors that expose setclipboard).
+
+	Shortcut: RightShift = show / hide window
+]]
+
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+local PlayerGui = player:WaitForChild("PlayerGui")
+
+--------------------------------------------------------------------- Config
+local LOW_SPEC_UI = true        -- true: skip strokes/gradients (better FPS on low-end devices)
+local MAX_ROWS = 400            -- cap for each value list (huge modules get truncated)
+local MAX_DEPTH = 6             -- how deep nested tables are walked
+local MAX_MODULES = 400         -- cap for the Detector scan results
+local TOGGLE_KEY = Enum.KeyCode.RightShift
+local MAX_VALUE_CHARS = 48      -- values longer than this are shortened inside rows
+
+-- Touch sizing: bigger boxes/buttons/rows when the device has a touchscreen,
+-- so every control is an easy tap target on phones and tablets.
+local TOUCH = UIS.TouchEnabled
+local ROW_H = TOUCH and 36 or 30
+local BOX_H = TOUCH and 40 or 32
+local BTN_H = TOUCH and 42 or 36
+local ROW_TEXT = TOUCH and 15 or 14
+local BOX_TEXT = TOUCH and 16 or 15
+
+--------------------------------------------------------------------- Colors
+local COL = {
+	bg       = Color3.fromRGB(20, 20, 28),
+	bar      = Color3.fromRGB(15, 15, 25),
+	panel    = Color3.fromRGB(30, 30, 40),
+	row      = Color3.fromRGB(45, 45, 60),
+	rowSel   = Color3.fromRGB(0, 110, 190),
+	accent   = Color3.fromRGB(0, 160, 255),
+	accentDk = Color3.fromRGB(0, 120, 255),
+	idle     = Color3.fromRGB(60, 60, 70),
+	green    = Color3.fromRGB(0, 170, 0),
+	danger   = Color3.fromRGB(160, 40, 40),
+	text     = Color3.fromRGB(220, 230, 255),
+	white    = Color3.fromRGB(255, 255, 255),
+	dim      = Color3.fromRGB(150, 155, 175),
+	okText   = Color3.fromRGB(90, 255, 130),
+	warnText = Color3.fromRGB(255, 255, 0),
+	errText  = Color3.fromRGB(255, 90, 90),
+	box      = Color3.fromRGB(40, 40, 50),
+}
+
+--------------------------------------------------------------------- Primitives
+local function trim(text)
+	return (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function makeLabel(text, order, height)
+	local label = Instance.new("TextLabel")
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.new(1, 0, 0, height or 22)
+	label.Text = text
+	label.TextColor3 = COL.text
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Font = Enum.Font.Gotham
+	label.TextSize = 15
+	label.LayoutOrder = order or 0
+	return label
+end
+
+local function makeStatus(order)
+	local label = makeLabel("Status: Ready", order, TOUCH and 40 or 34)
+	label.TextColor3 = COL.warnText
+	label.TextYAlignment = Enum.TextYAlignment.Top
+	label.TextWrapped = true
+	label.TextSize = 14
+	return label
+end
+
+local function setStatus(label, message, kind)
+	label.Text = "Status: " .. message
+	if kind == "ok" then
+		label.TextColor3 = COL.okText
+	elseif kind == "err" then
+		label.TextColor3 = COL.errText
+	else
+		label.TextColor3 = COL.warnText
+	end
+end
+
+local function makeBox(placeholder, order)
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(1, 0, 0, BOX_H)
+	box.BackgroundColor3 = COL.box
+	box.BorderSizePixel = 0
+	box.TextColor3 = COL.white
+	box.PlaceholderText = placeholder
+	box.PlaceholderColor3 = COL.dim
+	box.Font = Enum.Font.Gotham
+	box.TextSize = BOX_TEXT
+	box.TextXAlignment = Enum.TextXAlignment.Left
+	box.ClearTextOnFocus = false
+	box.ClipsDescendants = true
+	box.LayoutOrder = order or 0
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = box
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 10)
+	pad.PaddingRight = UDim.new(0, 10)
+	pad.Parent = box
+	return box
+end
+
+local function styleButton(btn, color, textSize, font)
+	btn.BackgroundColor3 = color
+	btn.BorderSizePixel = 0
+	btn.TextColor3 = COL.white
+	btn.Font = font or Enum.Font.GothamBold
+	btn.TextSize = textSize or 16
+	btn.AutoButtonColor = not LOW_SPEC_UI -- hover feedback only when effects are enabled
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = btn
+
+	if not LOW_SPEC_UI then
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromRGB(255, 255, 255)
+		stroke.Thickness = 1
+		stroke.Transparency = 0.6
+		stroke.Parent = btn
+	end
+	return btn
+end
+
+local function makeButton(text, order, color, size)
+	local btn = Instance.new("TextButton")
+	btn.Size = size or UDim2.new(1, 0, 0, BTN_H)
+	btn.Text = text
+	btn.LayoutOrder = order or 0
+	styleButton(btn, color or COL.accentDk)
+	return btn
+end
+
+local function makeRow(order)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, ROW_H)
+	btn.BackgroundColor3 = COL.row
+	btn.BorderSizePixel = 0
+	btn.TextColor3 = COL.white
+	btn.Font = Enum.Font.Gotham
+	btn.TextSize = ROW_TEXT
+	btn.TextXAlignment = Enum.TextXAlignment.Left
+	btn.TextTruncate = Enum.TextTruncate.AtEnd
+	btn.AutoButtonColor = not LOW_SPEC_UI
+	btn.LayoutOrder = order or 0
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 6)
+	corner.Parent = btn
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 10)
+	pad.PaddingRight = UDim.new(0, 10)
+	pad.Parent = btn
+
+	if not LOW_SPEC_UI then
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromRGB(0, 150, 255)
+		stroke.Thickness = 1
+		stroke.Transparency = 0.7
+		stroke.Parent = btn
+	end
+	return btn
+end
+
+-- Row list: owns buttons for one scrollable list (selection, filtering, clearing).
+local function newRowList(scrollFrame)
+	local list = { scroll = scrollFrame, rows = {}, selected = nil }
+
+	function list:clear()
+		for _, row in ipairs(self.rows) do
+			row.btn:Destroy()
+		end
+		self.rows = {}
+		self.selected = nil
+	end
+
+	function list:add(rowText, searchText, data, onSelect)
+		local row = {
+			btn = makeRow(#self.rows + 1),
+			data = data,
+			searchText = string.lower(searchText or rowText),
+		}
+		row.btn.Text = rowText
+		row.btn.Parent = self.scroll
+		row.btn.MouseButton1Click:Connect(function()
+			self:select(row)
+			if onSelect then
+				onSelect(row)
+			end
+		end)
+		self.rows[#self.rows + 1] = row
+		return row
+	end
+
+	function list:select(row)
+		if self.selected and self.selected.btn then
+			self.selected.btn.BackgroundColor3 = COL.row
+		end
+		self.selected = row
+		row.btn.BackgroundColor3 = COL.rowSel
+	end
+
+	function list:filter(query)
+		query = string.lower(trim(query))
+		local shown = 0
+		for _, row in ipairs(self.rows) do
+			local visible = (query == "") or (string.find(row.searchText, query, 1, true) ~= nil)
+			row.btn.Visible = visible
+			if visible then
+				shown = shown + 1
+			end
+		end
+		return shown
+	end
+
+	return list
+end
+
+--------------------------------------------------------------------- Data helpers
+local function copyKeys(source)
+	local copy = {}
+	for i = 1, #source do
+		copy[i] = source[i]
+	end
+	return copy
+end
+
+local function keysToDisplay(keys)
+	local parts = {}
+	for i = 1, #keys do
+		parts[i] = tostring(keys[i])
+	end
+	return table.concat(parts, ".")
+end
+
+local function sortedKeys(tbl)
+	local keys = {}
+	for key in pairs(tbl) do
+		keys[#keys + 1] = key
+	end
+	table.sort(keys, function(a, b)
+		local typeA, typeB = type(a), type(b)
+		if typeA == typeB and (typeA == "number" or typeA == "string") then
+			return a < b
+		end
+		return tostring(a) < tostring(b)
+	end)
+	return keys
+end
+
+-- Case-insensitive child lookup ("replicatedstorage.data" resolves fine).
+local function findChildCI(parent, name)
+	local direct = parent:FindFirstChild(name)
+	if direct then
+		return direct
+	end
+	local lowerName = string.lower(name)
+	for _, child in ipairs(parent:GetChildren()) do
+		if string.lower(child.Name) == lowerName then
+			return child
+		end
+	end
+	return nil
+end
+
+-- Accepts pasted forms like "game.ReplicatedStorage.Data.Maps".
+local function getInstanceByPath(path)
+	path = trim(path)
+	if string.sub(path, 1, 5) == "game." then
+		path = string.sub(path, 6)
+	end
+	path = path:gsub("%s*%.%s*", ".")
+	path = path:gsub("^[%.]+", "")
+	path = path:gsub("[%.]+$", "")
+	if path == "" then
+		return nil, "Path is empty."
+	end
+
+	local current = game
+	for part in string.gmatch(path, "[^%.]+") do
+		if not (part == "game" and current == game) then
+			local child = findChildCI(current, part)
+			if not child then
+				return nil, "Could not find \"" .. part .. "\" inside " .. current:GetFullName() .. "."
+			end
+			current = child
+		end
+	end
+	return current
+end
+
+-- Readable path for any instance ("ReplicatedStorage.Data.Maps",
+-- "Players.Me.PlayerScripts.X", ...). No service table needed.
+local function getInstancePath(inst)
+	local parts = {}
+	local current = inst
+	local guard = 0
+	while current and current ~= game and guard < 64 do
+		table.insert(parts, 1, current.Name)
+		current = current.Parent
+		guard = guard + 1
+	end
+	return table.concat(parts, ".")
+end
+
+-- Collects every leaf (non-table) value as { keys = {...}, display = "...", valueType = "..." }.
+-- Sorted, cycle-safe and capped by MAX_ROWS / MAX_DEPTH so a huge module
+-- (or a self-referencing table) cannot freeze or overflow the script.
+local function collectTablePaths(rootTable)
+	local entries = {}
+	local pathStack = {}
+	local openTables = {}
+	local truncated = false
+
+	local function walk(tbl, depth)
+		if truncated then
+			return
+		end
+		if openTables[tbl] then
+			truncated = true -- cycle
+			return
+		end
+		if depth > MAX_DEPTH then
+			if next(tbl) ~= nil then
+				truncated = true
+			end
+			return
+		end
+
+		openTables[tbl] = true
+		for _, key in ipairs(sortedKeys(tbl)) do
+			if #entries >= MAX_ROWS then
+				truncated = true
+				break
+			end
+			pathStack[#pathStack + 1] = key
+			local value = tbl[key]
+			if typeof(value) == "table" then
+				walk(value, depth + 1)
+			else
+				entries[#entries + 1] = {
+					keys = copyKeys(pathStack),
+					display = keysToDisplay(pathStack),
+					valueType = typeof(value),
+				}
+			end
+			pathStack[#pathStack] = nil
+			if truncated then
+				break
+			end
+		end
+		openTables[tbl] = nil
+	end
+
+	walk(rootTable, 1)
+	return entries, truncated
+end
+
+local function getByKeys(rootTable, keys)
+	local current = rootTable
+	for i = 1, #keys do
+		if typeof(current) ~= "table" then
+			return nil
+		end
+		current = current[keys[i]]
+	end
+	return current
+end
+
+local function setByKeys(rootTable, keys, value)
+	local current = rootTable
+	for i = 1, #keys - 1 do
+		if typeof(current) ~= "table" then
+			return false, "Not a table at \"" .. tostring(keys[i]) .. "\"."
+		end
+		current = current[keys[i]]
+		if current == nil then
+			return false, "Missing \"" .. tostring(keys[i]) .. "\" (did the game change it?)."
+		end
+	end
+	if typeof(current) ~= "table" then
+		return false, "Target is not a table."
+	end
+	current[keys[#keys]] = value
+	return true
+end
+
+local function isEditableType(valueType)
+	return valueType == "number" or valueType == "boolean"
+		or valueType == "string" or valueType == "nil"
+end
+
+-- Keeps the value's original type: a string field stays a string even if the
+-- text looks numeric. Returns (ok, value, errorMessage).
+local function coerceValue(text, originalValue)
+	text = trim(text)
+	local currentType = typeof(originalValue)
+
+	if currentType == "number" then
+		local number = tonumber(text)
+		if not number then
+			return false, nil, "Expected a number, got \"" .. text .. "\"."
+		end
+		return true, number
+	elseif currentType == "boolean" then
+		local lowered = string.lower(text)
+		if lowered == "true" or lowered == "1" then
+			return true, true
+		end
+		if lowered == "false" or lowered == "0" then
+			return true, false
+		end
+		return false, nil, "Expected true or false."
+	elseif currentType == "string" then
+		return true, text
+	elseif currentType == "nil" then
+		local lowered = string.lower(text)
+		if lowered == "nil" then
+			return true, nil
+		end
+		if lowered == "true" then
+			return true, true
+		end
+		if lowered == "false" then
+			return true, false
+		end
+		local number = tonumber(text)
+		if number then
+			return true, number
+		end
+		return true, text
+	else
+		return false, nil, currentType .. " values can't be edited here."
+	end
+end
+
+local function formatValue(value)
+	local valueType = typeof(value)
+	local text
+	if valueType == "string" then
+		text = "\"" .. value .. "\""
+	elseif valueType == "function" then
+		text = "function"
+	elseif valueType == "table" then
+		text = "{ table }"
+	else
+		text = tostring(value)
+	end
+	if #text > MAX_VALUE_CHARS then
+		text = string.sub(text, 1, MAX_VALUE_CHARS) .. "..."
+	end
+	return text
+end
+
+local function pathRowText(entry, value)
+	return entry.display .. " = " .. formatValue(value)
+end
+
+local function copyToClipboard(text)
+	if type(setclipboard) == "function" then
+		local ok = pcall(setclipboard, text)
+		return ok
+	end
+	return false
+end
+
+local function copyPathToClipboard(path, statusLabel)
+	if not path or path == "" then
+		setStatus(statusLabel, "Nothing selected to copy yet.", "err")
+		return
+	end
+	if copyToClipboard(path) then
+		setStatus(statusLabel, "Copied \"" .. path .. "\".", "ok")
+	else
+		setStatus(statusLabel, "Clipboard isn't available in this environment.", "err")
+	end
+end
+
+-- Scans the containers a local player can actually reach.
+local function enumerateModuleScripts()
+	local roots = {
+		game:GetService("ReplicatedStorage"),
+		Workspace,
+		player:FindFirstChild("PlayerScripts"),
+		player:FindFirstChild("PlayerGui"),
+		player:FindFirstChild("Backpack"),
+	}
+
+	local list = {}
+	for _, root in ipairs(roots) do
+		if root then
+			for _, desc in ipairs(root:GetDescendants()) do
+				if desc:IsA("ModuleScript") then
+					list[#list + 1] = { inst = desc, path = getInstancePath(desc) }
+				end
+			end
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.path < b.path
+	end)
+	return list
+end
+
+--------------------------------------------------------------------- GUI shell
+local mainGui = Instance.new("ScreenGui")
+mainGui.Name = "ModuleEditorGui"
+mainGui.IgnoreGuiInset = true
+mainGui.ResetOnSpawn = false
+mainGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+mainGui.Parent = PlayerGui
+
+local toggleGui = Instance.new("ScreenGui")
+toggleGui.Name = "ModuleEditorToggle"
+toggleGui.IgnoreGuiInset = true
+toggleGui.ResetOnSpawn = false
+toggleGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+toggleGui.Parent = PlayerGui
+
+-- Floating show/hide button (draggable)
+local floatBtn = Instance.new("TextButton")
+floatBtn.Name = "ToggleButton"
+floatBtn.AnchorPoint = Vector2.new(1, 1)
+floatBtn.Position = UDim2.new(1, -16, 1, -20)
+floatBtn.Size = UDim2.new(0, TOUCH and 60 or 54, 0, TOUCH and 60 or 54)
+floatBtn.BackgroundColor3 = COL.accentDk
+floatBtn.BorderSizePixel = 0
+floatBtn.Text = "ME"
+floatBtn.TextSize = TOUCH and 18 or 17
+floatBtn.TextColor3 = COL.white
+floatBtn.Font = Enum.Font.GothamBlack
+floatBtn.AutoButtonColor = not LOW_SPEC_UI
+floatBtn.Active = true -- touch input reaches the button on mobile
+floatBtn.Visible = false
+floatBtn.Parent = toggleGui
+do
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(1, 0)
+	corner.Parent = floatBtn
+	if not LOW_SPEC_UI then
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = COL.white
+		stroke.Transparency = 0.5
+		stroke.Thickness = 2
+		stroke.Parent = floatBtn
+	end
+end
+
+-- Main window frame
+local frame = Instance.new("Frame")
+frame.Name = "MainFrame"
+frame.AnchorPoint = Vector2.new(0.5, 0.5)
+frame.Size = UDim2.new(0.88, 0, 0.82, 0)
+frame.Position = UDim2.new(0.5, 0, 0.5, 0)
+frame.BackgroundColor3 = COL.bg
+frame.BorderSizePixel = 0
+frame.Parent = mainGui
+do
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 12)
+	corner.Parent = frame
+
+	if not LOW_SPEC_UI then
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromRGB(0, 170, 255)
+		stroke.Thickness = 2
+		stroke.Transparency = 0.3
+		stroke.Parent = frame
+
+		local grad = Instance.new("UIGradient")
+		grad.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(12, 12, 20)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(34, 34, 50)),
+		})
+		grad.Rotation = 90
+		grad.Parent = frame
+	end
+end
+
+-- Top bar: title + keyboard hint + minimize/close
+local TOP_BTN_W = TOUCH and 44 or 36
+local TOP_BTN_H = TOUCH and 34 or 28
+local TOP_BTNS_WIDTH = TOP_BTN_W * 2 + 16 -- hide + close + gap
+
+local hideBtn, closeBtn
+
+local topBar = Instance.new("Frame")
+topBar.Name = "TopBar"
+topBar.Size = UDim2.new(1, 0, 0, 40)
+topBar.BackgroundColor3 = COL.bar
+topBar.BorderSizePixel = 0
+topBar.Active = true -- makes sure drag input is received on touch devices
+topBar.Parent = frame
+do
+	local barCorner = Instance.new("UICorner")
+	barCorner.CornerRadius = UDim.new(0, 12)
+	barCorner.Parent = topBar
+
+	-- Room for the shortcut hint only when a keyboard can actually send it
+	local keyHintWidth = UIS.KeyboardEnabled and 116 or 0
+
+	local title = Instance.new("TextLabel")
+	title.BackgroundTransparency = 1
+	title.Size = UDim2.new(1, -(TOP_BTNS_WIDTH + keyHintWidth + 14), 1, 0)
+	title.Position = UDim2.new(0, 12, 0, 0)
+	title.Text = "Module Editor"
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.TextTruncate = Enum.TextTruncate.AtEnd
+	title.TextColor3 = Color3.fromRGB(0, 200, 255)
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = TOUCH and 17 or 16
+	title.Parent = topBar
+
+	-- Keyboard shortcut hint (only meaningful when a keyboard exists)
+	local keyHint = Instance.new("TextLabel")
+	keyHint.Name = "KeyHint"
+	keyHint.BackgroundTransparency = 1
+	keyHint.Size = UDim2.new(0, 100, 0, 18)
+	keyHint.Position = UDim2.new(1, -(TOP_BTNS_WIDTH + 16), 0.5, -9)
+	keyHint.Text = "[" .. TOGGLE_KEY.Name .. "]"
+	keyHint.TextXAlignment = Enum.TextXAlignment.Right
+	keyHint.TextColor3 = COL.dim
+	keyHint.Font = Enum.Font.Gotham
+	keyHint.TextSize = 13
+	keyHint.Visible = UIS.KeyboardEnabled
+	keyHint.Parent = topBar
+
+	hideBtn = Instance.new("TextButton")
+	hideBtn.Size = UDim2.new(0, TOP_BTN_W, 0, TOP_BTN_H)
+	hideBtn.Position = UDim2.new(1, -(TOP_BTN_W * 2 + 16), 0.5, -(TOP_BTN_H / 2))
+	hideBtn.Text = "-"
+	hideBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 55)
+	hideBtn.TextColor3 = COL.white
+	hideBtn.Font = Enum.Font.GothamBold
+	hideBtn.TextSize = TOUCH and 22 or 20
+	hideBtn.AutoButtonColor = not LOW_SPEC_UI
+	hideBtn.BorderSizePixel = 0
+	hideBtn.Parent = topBar
+	local hbCorner = Instance.new("UICorner")
+	hbCorner.CornerRadius = UDim.new(0, 8)
+	hbCorner.Parent = hideBtn
+
+	closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.new(0, TOP_BTN_W, 0, TOP_BTN_H)
+	closeBtn.Position = UDim2.new(1, -(TOP_BTN_W + 8), 0.5, -(TOP_BTN_H / 2))
+	closeBtn.Text = "X"
+	closeBtn.BackgroundColor3 = COL.danger
+	closeBtn.TextColor3 = COL.white
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = TOUCH and 18 or 17
+	closeBtn.AutoButtonColor = not LOW_SPEC_UI
+	closeBtn.BorderSizePixel = 0
+	closeBtn.Parent = topBar
+	local cbCorner = Instance.new("UICorner")
+	cbCorner.CornerRadius = UDim.new(0, 8)
+	cbCorner.Parent = closeBtn
+
+	hideBtn.Name = "HideButton"
+	closeBtn.Name = "CloseButton"
+end
+
+-- Tab bar
+local TAB_H = TOUCH and 40 or 32
+local CONTENT_TOP = 44 + TAB_H + 6 -- y where tab content starts
+
+local tabBar = Instance.new("Frame")
+tabBar.Name = "TabBar"
+tabBar.Position = UDim2.new(0, 12, 0, 44)
+tabBar.Size = UDim2.new(1, -24, 0, TAB_H)
+tabBar.BackgroundTransparency = 1
+tabBar.BorderSizePixel = 0
+tabBar.Parent = frame
+
+local manualTabBtn = Instance.new("TextButton")
+manualTabBtn.Size = UDim2.new(0.5, -6, 1, 0)
+manualTabBtn.Position = UDim2.new(0, 0, 0, 0)
+manualTabBtn.Text = "Manual"
+manualTabBtn.LayoutOrder = 1
+manualTabBtn.Parent = tabBar
+styleButton(manualTabBtn, COL.accent, TOUCH and 17 or 16)
+
+local detectorTabBtn = Instance.new("TextButton")
+detectorTabBtn.Size = UDim2.new(0.5, -6, 1, 0)
+detectorTabBtn.Position = UDim2.new(0.5, 6, 0, 0)
+detectorTabBtn.Text = "Detector"
+detectorTabBtn.LayoutOrder = 2
+detectorTabBtn.Parent = tabBar
+styleButton(detectorTabBtn, COL.idle, TOUCH and 17 or 16)
+
+local function setTabSelected(btn, selected)
+	btn.BackgroundColor3 = selected and COL.accent or COL.idle
+end
+
+-- Tab content containers (both scroll vertically).
+local manualContainer = Instance.new("ScrollingFrame")
+manualContainer.Name = "ManualContent"
+manualContainer.Position = UDim2.new(0, 12, 0, CONTENT_TOP)
+manualContainer.Size = UDim2.new(1, -24, 1, -(CONTENT_TOP + 12))
+manualContainer.BackgroundTransparency = 1
+manualContainer.BorderSizePixel = 0
+manualContainer.ScrollBarThickness = 6
+manualContainer.ScrollBarImageColor3 = COL.accent
+manualContainer.CanvasSize = UDim2.new(0, 0, 0, 0)
+manualContainer.AutomaticCanvasSize = Enum.AutomaticSize.Y
+manualContainer.Parent = frame
+
+local manualListLayout = Instance.new("UIListLayout")
+manualListLayout.Parent = manualContainer
+manualListLayout.Padding = UDim.new(0, 8)
+manualListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local detectorContainer = Instance.new("ScrollingFrame")
+detectorContainer.Name = "DetectorContent"
+detectorContainer.Position = UDim2.new(0, 12, 0, CONTENT_TOP)
+detectorContainer.Size = UDim2.new(1, -24, 1, -(CONTENT_TOP + 12))
+detectorContainer.BackgroundTransparency = 1
+detectorContainer.BorderSizePixel = 0
+detectorContainer.ScrollBarThickness = 6
+detectorContainer.ScrollBarImageColor3 = COL.accent
+detectorContainer.CanvasSize = UDim2.new(0, 0, 0, 0)
+detectorContainer.AutomaticCanvasSize = Enum.AutomaticSize.Y
+detectorContainer.Visible = false
+detectorContainer.Parent = frame
+
+local detectorListLayout = Instance.new("UIListLayout")
+detectorListLayout.Parent = detectorContainer
+detectorListLayout.Padding = UDim.new(0, 8)
+detectorListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+--------------------------------------------------------------------- Manual tab widgets
+local moduleLabel = makeLabel("ModuleScript path (e.g. ReplicatedStorage.Data.Maps)", 1)
+moduleLabel.Parent = manualContainer
+
+local moduleBox = makeBox("ReplicatedStorage.Data.Maps", 2)
+moduleBox.Parent = manualContainer
+
+local loadButton = makeButton("Load", 3, COL.accentDk)
+loadButton.Parent = manualContainer
+
+local MANUAL_PATHS_HINT = "Select a table path below:"
+local pathLabel = makeLabel(MANUAL_PATHS_HINT, 4)
+pathLabel.Parent = manualContainer
+
+local manualSearchBox = makeBox("Filter paths... (e.g. health)", 5)
+manualSearchBox.Parent = manualContainer
+
+-- Side-by-side split: left = path list, right = value editor. Always
+-- side-by-side (phones included) so editing a value never means scrolling
+-- back and forth between two stacked sections.
+local SPLIT_H = TOUCH and 320 or 290
+
+local manualSplit = Instance.new("Frame")
+manualSplit.Name = "ManualSplit"
+manualSplit.Size = UDim2.new(1, 0, 0, SPLIT_H)
+manualSplit.BackgroundTransparency = 1
+manualSplit.BorderSizePixel = 0
+manualSplit.LayoutOrder = 6
+manualSplit.Parent = manualContainer
+
+local manualRowLayout = Instance.new("UIListLayout")
+manualRowLayout.Parent = manualSplit
+manualRowLayout.FillDirection = Enum.FillDirection.Horizontal
+manualRowLayout.HorizontalAlignment = Enum.HorizontalAlignment.Left
+manualRowLayout.SortOrder = Enum.SortOrder.LayoutOrder
+manualRowLayout.Padding = UDim.new(0, 8)
+
+local leftPane = Instance.new("Frame")
+leftPane.Name = "LeftPane"
+leftPane.BackgroundTransparency = 1
+leftPane.BorderSizePixel = 0
+leftPane.Size = UDim2.new(0.5, -4, 1, 0)
+leftPane.LayoutOrder = 1
+leftPane.Parent = manualSplit
+do
+	local layout = Instance.new("UIListLayout")
+	layout.Parent = leftPane
+	layout.Padding = UDim.new(0, 6)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+end
+
+local rightPane = Instance.new("Frame")
+rightPane.Name = "RightPane"
+rightPane.BackgroundTransparency = 1
+rightPane.BorderSizePixel = 0
+rightPane.Size = UDim2.new(0.5, -4, 1, 0)
+rightPane.LayoutOrder = 2
+rightPane.Parent = manualSplit
+do
+	local layout = Instance.new("UIListLayout")
+	layout.Parent = rightPane
+	layout.Padding = UDim.new(0, 6)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+end
+
+local manualScroll = Instance.new("ScrollingFrame")
+manualScroll.Name = "PathList"
+manualScroll.Size = UDim2.new(1, 0, 1, 0)
+manualScroll.BackgroundColor3 = COL.panel
+manualScroll.BorderSizePixel = 0
+manualScroll.ScrollBarThickness = 6
+manualScroll.ScrollBarImageColor3 = COL.accent
+manualScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+manualScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+manualScroll.LayoutOrder = 1
+manualScroll.Parent = leftPane
+do
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = manualScroll
+end
+
+local manualScrollLayout = Instance.new("UIListLayout")
+manualScrollLayout.Parent = manualScroll
+manualScrollLayout.SortOrder = Enum.SortOrder.LayoutOrder
+manualScrollLayout.Padding = UDim.new(0, 2)
+
+local manualSelectedLabel = makeLabel("Selected Path: (none)", 1, TOUCH and 40 or 34)
+manualSelectedLabel.TextWrapped = true
+manualSelectedLabel.Parent = rightPane
+
+local manualTypeLabel = makeLabel("Type: -", 2)
+manualTypeLabel.TextColor3 = COL.dim
+manualTypeLabel.Parent = rightPane
+
+local valueLabel = makeLabel("Value", 3)
+valueLabel.Parent = rightPane
+
+local valueBox = makeBox("e.g. 12345", 4)
+valueBox.Parent = rightPane
+
+local _, manualSetButton, manualCopyButton = (function()
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, BTN_H)
+	row.BackgroundTransparency = 1
+	row.BorderSizePixel = 0
+	row.LayoutOrder = 5
+	row.Parent = rightPane
+
+	local layout = Instance.new("UIListLayout")
+	layout.Parent = row
+	layout.FillDirection = Enum.FillDirection.Horizontal
+	layout.Padding = UDim.new(0, 8)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+
+	local setBtn = makeButton("Set", 1, COL.green, UDim2.new(1, -118, 1, 0))
+	setBtn.Parent = row
+	local copyBtn = makeButton("Copy Path", 2, COL.idle, UDim2.new(0, 110, 1, 0))
+	copyBtn.Parent = row
+	return row, setBtn, copyBtn
+end)()
+
+local manualStatus = makeStatus(7)
+manualStatus.Parent = manualContainer
+
+local manualPathList = newRowList(manualScroll)
+
+--------------------------------------------------------------------- Detector tab widgets
+local detHeader = makeLabel("Detected ModuleScripts", 1)
+detHeader.Parent = detectorContainer
+
+local detModuleSearchBox = makeBox("Filter modules... (name or path)", 2)
+detModuleSearchBox.Parent = detectorContainer
+
+local refreshBtn = makeButton("Refresh Modules", 3, COL.accentDk)
+refreshBtn.Parent = detectorContainer
+
+local LIST_H = TOUCH and 170 or 150
+
+local moduleListScroll = Instance.new("ScrollingFrame")
+moduleListScroll.Name = "ModuleList"
+moduleListScroll.Size = UDim2.new(1, 0, 0, LIST_H)
+moduleListScroll.BackgroundColor3 = COL.panel
+moduleListScroll.BorderSizePixel = 0
+moduleListScroll.ScrollBarThickness = 6
+moduleListScroll.ScrollBarImageColor3 = COL.accent
+moduleListScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+moduleListScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+moduleListScroll.LayoutOrder = 4
+moduleListScroll.Parent = detectorContainer
+do
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = moduleListScroll
+end
+
+local moduleListLayout = Instance.new("UIListLayout")
+moduleListLayout.Parent = moduleListScroll
+moduleListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+moduleListLayout.Padding = UDim.new(0, 2)
+
+local selectedModuleLabel = makeLabel("Selected Module: (none)", 5, TOUCH and 40 or 34)
+selectedModuleLabel.TextWrapped = true
+selectedModuleLabel.Parent = detectorContainer
+
+local detStatus = makeStatus(6)
+detStatus.Parent = detectorContainer
+
+local detectorModuleList = newRowList(moduleListScroll)
+
+--------------------------------------------------------------------- Dragging / window management
+local function getViewportSize()
+	local camera = Workspace.CurrentCamera
+	if camera then
+		return camera.ViewportSize
+	end
+	return Vector2.new(1280, 720)
+end
+
+-- Keeps a dragged object mostly on screen: at least 64px of it (or the whole
+-- object when it is smaller than that) must stay visible. This is much more
+-- generous than a strict "fully inside" clamp - the window covers 88% of the
+-- screen, so a strict clamp would only allow ~30px of travel on a phone.
+local function clampToScreen(sizePx, anchor, pos)
+	local viewport = getViewportSize()
+	local keepX = math.min(64, sizePx.X)
+	local keepY = math.min(64, sizePx.Y)
+
+	local x = pos.X.Scale * viewport.X + pos.X.Offset
+	local y = pos.Y.Scale * viewport.Y + pos.Y.Offset
+
+	-- Left edge must stay at or left of (viewport.X - keepX),
+	-- right edge at or right of keepX.
+	local minX = keepX - (1 - anchor.X) * sizePx.X
+	local maxX = viewport.X - keepX + anchor.X * sizePx.X
+	if maxX < minX then
+		x = viewport.X * 0.5
+	else
+		x = math.clamp(x, minX, maxX)
+	end
+
+	local minY = keepY - (1 - anchor.Y) * sizePx.Y
+	local maxY = viewport.Y - keepY + anchor.Y * sizePx.Y
+	if maxY < minY then
+		y = viewport.Y * 0.5
+	else
+		y = math.clamp(y, minY, maxY)
+	end
+
+	return UDim2.new(0, x, 0, y)
+end
+
+-- Generic drag that works with a mouse AND with fingers.
+-- `handle` receives the input (a bar or a button), `target` is what moves.
+--
+-- This uses the exact input channels the v4 script used, because those are
+-- proven to drag on phones:
+--   start: handle.InputBegan        (Touch / MouseButton1)
+--   move:  UserInputService.InputChanged (Touch / MouseMovement / MouseButton1)
+--   end:   only the input that STARTED the drag (input.Changed -> End/Cancel),
+--          so a second finger lifting mid-drag cannot cancel it.
+--
+-- Two v5 regressions are deliberately NOT carried over:
+--   * reading `input.Target` in InputBegan: InputObject has no Target member,
+--     the read throws inside the handler, the drag never starts - and since
+--     MouseButton1Click still fires, the button only ever "opened" instead of
+--     dragging. That is exactly what broke mobile.
+--   * converting the start position through Camera.ViewportSize: the original
+--     UDim2 (scale + offset) is kept instead, like v4.
+local function enableDrag(handle, target, callbacks)
+	callbacks = callbacks or {}
+
+	local dragging = false
+	local dragStart = nil -- screen position where the drag started (Vector3)
+	local startPos = nil   -- target.Position copied verbatim (scale + offset)
+	local travel = 0       -- farthest the finger/mouse moved from the start
+	local watchConn = nil  -- watches the input that started this drag
+
+	local function endDrag()
+		if not dragging then
+			return
+		end
+		dragging = false
+		if watchConn then
+			watchConn:Disconnect()
+			watchConn = nil
+		end
+		if callbacks.onEnd then
+			callbacks.onEnd()
+		end
+	end
+
+	-- Start: press / finger down on the handle.
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1
+			and input.UserInputType ~= Enum.UserInputType.Touch then
+			return
+		end
+
+		dragging = true
+		dragStart = input.Position
+		startPos = target.Position
+		travel = 0
+		if callbacks.onStart then
+			callbacks.onStart()
+		end
+
+		-- Track THE starting input only: touch objects persist and update
+		-- every frame, mouse press objects update when the button is released.
+		if watchConn then
+			watchConn:Disconnect()
+		end
+		watchConn = input.Changed:Connect(function()
+			local state = input.UserInputState
+			if state == Enum.UserInputState.End or state == Enum.UserInputState.Cancel then
+				endDrag()
+			end
+		end)
+	end)
+
+	-- Movement: same formula as v4 (start + delta), then clamped so the
+	-- object cannot be lost off-screen.
+	UIS.InputChanged:Connect(function(input)
+		if not dragging then
+			return
+		end
+		local kind = input.UserInputType
+		if kind ~= Enum.UserInputType.Touch
+			and kind ~= Enum.UserInputType.MouseMovement
+			and kind ~= Enum.UserInputType.MouseButton1 then
+			return
+		end
+
+		local delta = input.Position - dragStart
+		travel = math.max(travel, math.sqrt(delta.X * delta.X + delta.Y * delta.Y))
+
+		local wanted = UDim2.new(
+			startPos.X.Scale, startPos.X.Offset + delta.X,
+			startPos.Y.Scale, startPos.Y.Offset + delta.Y
+		)
+		target.Position = clampToScreen(target.AbsoluteSize, target.AnchorPoint, wanted)
+
+		if callbacks.onMove then
+			callbacks.onMove(travel)
+		end
+	end)
+end
+
+local function openWindow()
+	mainGui.Enabled = true
+	frame.Visible = true
+	floatBtn.Visible = false
+end
+
+local function minimizeWindow()
+	frame.Visible = false
+	floatBtn.Visible = true
+end
+
+local function closeWindow()
+	mainGui.Enabled = false
+	floatBtn.Visible = true
+end
+
+-- Floating button: drag to reposition (finger or mouse), but a real tap
+-- (no drag) toggles the window.
+local floatDragDistance = 0
+enableDrag(floatBtn, floatBtn, {
+	onStart = function()
+		floatDragDistance = 0
+	end,
+	onMove = function(travelled)
+		floatDragDistance = math.max(floatDragDistance, travelled)
+	end,
+})
+
+floatBtn.MouseButton1Click:Connect(function()
+	if floatDragDistance > 8 then
+		floatDragDistance = 0
+		return
+	end
+	openWindow()
+end)
+
+-- Title bar drag (also works with a finger swipe).
+enableDrag(topBar, frame, {})
+
+hideBtn.MouseButton1Click:Connect(minimizeWindow)
+closeBtn.MouseButton1Click:Connect(closeWindow)
+
+-- Keyboard toggle; ignored while typing in a box or chatting.
+UIS.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then
+		return
+	end
+	if input.KeyCode == TOGGLE_KEY then
+		if mainGui.Enabled and frame.Visible then
+			closeWindow()
+		else
+			openWindow()
+		end
+	end
+end)
+
+--------------------------------------------------------------------- Tabs
+local function showManual()
+	manualContainer.Visible = true
+	detectorContainer.Visible = false
+	setTabSelected(manualTabBtn, true)
+	setTabSelected(detectorTabBtn, false)
+end
+
+local function showDetector()
+	manualContainer.Visible = false
+	detectorContainer.Visible = true
+	setTabSelected(manualTabBtn, false)
+	setTabSelected(detectorTabBtn, true)
+end
+
+manualTabBtn.MouseButton1Click:Connect(showManual)
+detectorTabBtn.MouseButton1Click:Connect(showDetector)
+showManual()
+
+--------------------------------------------------------------------- Manual logic
+local manualTable = nil
+local manualModule = nil
+
+local function updatePathLabel(list, label, query, baseText)
+	local shown = list:filter(query)
+	if shown == 0 and #list.rows > 0 then
+		label.Text = "No paths match your search."
+	else
+		label.Text = baseText
+	end
+end
+
+local function resetManualEditor()
+	manualSelectedLabel.Text = "Selected Path: (none)"
+	manualTypeLabel.Text = "Type: -"
+	valueBox.Text = ""
+end
+
+local function onManualPathSelected(row)
+	local entry = row.data
+	manualSelectedLabel.Text = "Selected Path: " .. entry.display
+	if not manualTable then
+		return
+	end
+	local current = getByKeys(manualTable, entry.keys)
+	local currentType = typeof(current)
+	manualTypeLabel.Text = "Type: " .. currentType
+	entry.valueType = currentType
+	if isEditableType(currentType) then
+		valueBox.Text = tostring(current)
+	else
+		valueBox.Text = ""
+	end
+end
+
+local function loadManualModule()
+	manualPathList:clear()
+	manualTable = nil
+	manualModule = nil
+	pathLabel.Text = MANUAL_PATHS_HINT
+	resetManualEditor()
+
+	local rawPath = trim(moduleBox.Text)
+	if rawPath == "" then
+		setStatus(manualStatus, "Enter a ModuleScript path, then tap Load.", "err")
+		return
+	end
+	setStatus(manualStatus, "Loading " .. rawPath .. " ...", "info")
+
+	local moduleInstance, pathError = getInstanceByPath(rawPath)
+	if not moduleInstance then
+		setStatus(manualStatus, pathError or "Path not found.", "err")
+		return
+	end
+	if not moduleInstance:IsA("ModuleScript") then
+		setStatus(manualStatus, moduleInstance:GetFullName() .. " is a "
+			.. moduleInstance.ClassName .. ", not a ModuleScript.", "err")
+		return
+	end
+
+	local ok, result = pcall(require, moduleInstance)
+	if not ok then
+		setStatus(manualStatus, "require() failed: " .. tostring(result), "err")
+		return
+	end
+	if typeof(result) ~= "table" then
+		setStatus(manualStatus, "Module returned " .. typeof(result)
+			.. "; a table is required.", "err")
+		return
+	end
+
+	local entries, truncated = collectTablePaths(result)
+	if #entries == 0 then
+		setStatus(manualStatus, "No editable values found in this module.", "err")
+		return
+	end
+
+	manualModule = moduleInstance
+	manualTable = result
+
+	for _, entry in ipairs(entries) do
+		manualPathList:add(
+			pathRowText(entry, getByKeys(result, entry.keys)),
+			entry.display,
+			entry,
+			onManualPathSelected
+		)
+	end
+	updatePathLabel(manualPathList, pathLabel, manualSearchBox.Text, MANUAL_PATHS_HINT)
+
+	local message = "Loaded " .. #entries .. " value(s). Tap a path to edit."
+	if truncated then
+		message = message .. " (capped: " .. MAX_ROWS .. " rows / depth " .. MAX_DEPTH .. ")"
+	end
+	setStatus(manualStatus, message, "ok")
+end
+
+local function applyManualSet()
+	local row = manualPathList.selected
+	if not manualTable or not row then
+		setStatus(manualStatus, "Load a module and tap a path first.", "err")
+		return
+	end
+
+	local entry = row.data
+	local current = getByKeys(manualTable, entry.keys)
+	local ok, newValue, err = coerceValue(valueBox.Text, current)
+	if not ok then
+		setStatus(manualStatus, err, "err")
+		return
+	end
+
+	local setOk, setErr = setByKeys(manualTable, entry.keys, newValue)
+	if not setOk then
+		setStatus(manualStatus, "Failed: " .. tostring(setErr), "err")
+		return
+	end
+
+	entry.valueType = typeof(newValue)
+	row.btn.Text = pathRowText(entry, newValue)
+	manualSelectedLabel.Text = "Selected Path: " .. entry.display
+	manualTypeLabel.Text = "Type: " .. entry.valueType
+	valueBox.Text = isEditableType(entry.valueType) and tostring(newValue) or ""
+	setStatus(manualStatus, "Set " .. entry.display .. " = " .. formatValue(newValue), "ok")
+end
+
+loadButton.MouseButton1Click:Connect(loadManualModule)
+moduleBox.FocusLost:Connect(function(enter)
+	if enter then
+		loadManualModule()
+	end
+end)
+
+manualSetButton.MouseButton1Click:Connect(applyManualSet)
+valueBox.FocusLost:Connect(function(enter)
+	if enter then
+		applyManualSet()
+	end
+end)
+
+manualCopyButton.MouseButton1Click:Connect(function()
+	local row = manualPathList.selected
+	if not row then
+		setStatus(manualStatus, "Tap a path first.", "err")
+		return
+	end
+	copyPathToClipboard(row.data.display, manualStatus)
+end)
+
+manualSearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	updatePathLabel(manualPathList, pathLabel, manualSearchBox.Text, MANUAL_PATHS_HINT)
+end)
+
+--------------------------------------------------------------------- Detector logic
+-- Old flow kept: tapping a module copies its path into the Manual tab and
+-- jumps straight there, where the path list and the value editor sit side by
+-- side (the module is loaded automatically; edit the path and tap Load again
+-- if you want a different one).
+local function useModuleInManual(inst)
+	local path = getInstancePath(inst)
+	moduleBox.Text = path
+	selectedModuleLabel.Text = "Selected Module: " .. path
+	showManual()
+	loadManualModule()
+end
+
+local function populateModuleList()
+	detectorModuleList:clear()
+	selectedModuleLabel.Text = "Selected Module: (none)"
+	setStatus(detStatus, "Scanning for ModuleScripts ...", "info")
+
+	local modules = enumerateModuleScripts()
+	if #modules == 0 then
+		setStatus(detStatus, "No ModuleScripts found in client-accessible containers.", "err")
+		return
+	end
+
+	local shown = math.min(#modules, MAX_MODULES)
+	for i = 1, shown do
+		local info = modules[i]
+		detectorModuleList:add(info.path, info.path, info.inst, function()
+			useModuleInManual(info.inst)
+		end)
+	end
+	detectorModuleList:filter(detModuleSearchBox.Text)
+
+	local message = "Found " .. #modules .. " module(s). Tap one to open it in Manual."
+	if #modules > shown then
+		message = "Found " .. #modules .. " modules (showing first "
+			.. shown .. "). Tap one to open it in Manual."
+	end
+	setStatus(detStatus, message, "ok")
+end
+
+refreshBtn.MouseButton1Click:Connect(populateModuleList)
+
+detModuleSearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	detectorModuleList:filter(detModuleSearchBox.Text)
+end)
+
+--------------------------------------------------------------------- Init
+populateModuleList()
+
+-- Keep the window on screen when the device rotates / resizes.
+do
+	local camera = Workspace.CurrentCamera
+	if camera then
+		camera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+			frame.Position = clampToScreen(frame.AbsoluteSize, frame.AnchorPoint, frame.Position)
+			floatBtn.Position = clampToScreen(floatBtn.AbsoluteSize, floatBtn.AnchorPoint, floatBtn.Position)
+		end)
+	end
+end
